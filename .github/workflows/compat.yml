@@ -1,0 +1,34 @@
+name: compat
+
+# Offline unit tests against the newest agent-framework-core (and prereleases) to catch
+# upstream renames early. Runs manually and on the 1st and 15th of each month.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "43 15 1,15 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --upgrade-package agent-framework-core
+      - run: uv run pytest
+
+  prerelease:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev
+      - run: uv pip install --upgrade --prerelease=allow agent-framework-core
+      - run: uv run --no-sync pytest

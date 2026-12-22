@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-framework-diffbot"
+version = "0.1.0"
+description = "Diffbot web search, page extraction, Knowledge Graph search, and LLM tools for Microsoft Agent Framework."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Diffbot", email = "support@diffbot.com" }]
+requires-python = ">=3.11"
+keywords = ["diffbot", "agent-framework", "microsoft", "agents", "tools", "web-search", "knowledge-graph"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Typing :: Typed",
+]
+dependencies = [
+  "agent-framework-core>=1.26,<2",
+  "diffbot>=3.4.1,<4",
+  "httpx>=0.27.0",
+  "pydantic>=2.8,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "pyright>=1.1.390", "ruff>=0.8"]
+
+[project.urls]
+Homepage = "https://github.com/diffbot/agent-framework-diffbot"
+Repository = "https://github.com/diffbot/agent-framework-diffbot"
+Issues = "https://github.com/diffbot/agent-framework-diffbot/issues"
+Changelog = "https://github.com/diffbot/agent-framework-diffbot/blob/main/CHANGELOG.md"
+Documentation = "https://docs.diffbot.com"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_framework_diffbot"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "samples", "README.md", "CHANGELOG.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["live: calls the real Diffbot API (needs DIFFBOT_API_TOKEN)"]
+addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ASYNC"]
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"

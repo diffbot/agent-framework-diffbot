@@ -1,0 +1,29 @@
+name: live-tests
+
+# Calls the real Diffbot API. Runs on pushes to main, manual dispatch, and on the
+# 1st and 15th of each month. Never runs on pull requests or forks.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 14 1,15 * *"
+
+permissions:
+  contents: read
+
+concurrency: live-tests
+
+jobs:
+  live:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      DIFFBOT_API_TOKEN: ${{ secrets.DIFFBOT_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --extra dev
+      - run: uv run pytest -m live -v
