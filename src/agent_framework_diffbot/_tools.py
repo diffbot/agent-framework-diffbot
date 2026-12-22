@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from . import _dql
 from ._errors import diffbot_errors
+from ._logging import install_httpx_token_filter
 
 logger = logging.getLogger("agent_framework_diffbot")
 
@@ -299,6 +300,7 @@ def _entities(resp: Any) -> list[dict[str, Any]]:
 
 
 def _tool(name: str, description: str, func: Any, model: type[BaseModel]) -> FunctionTool:
+    install_httpx_token_filter()  # standalone factories may be used without DiffbotTools
     return FunctionTool(name=name, description=description, func=func, input_model=model, approval_mode="never_require")
 
 
