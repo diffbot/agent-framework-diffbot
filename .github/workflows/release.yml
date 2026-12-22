@@ -1,0 +1,83 @@
+name: release
+
+# Publishing to PyPI uses trusted publishing (OIDC). An org admin must first configure a
+# PyPI trusted publisher: owner `diffbot`, repo `agent-framework-diffbot`, workflow
+# `release.yml`, no environment.
+#
+# DO NOT push a `v*` tag without maintainer approval: a tag push publishes to PyPI.
+# `workflow_dispatch` is a dry run (verify + build, no publish).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --extra dev
+      - name: Check versions match
+        run: |
+          pkg=$(uv run python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          mod=$(uv run python -c "import agent_framework_diffbot as m;print(m.__version__)")
+          echo "pyproject=$pkg module=$mod"
+          test "$pkg" = "$mod"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then test "v$pkg" = "${GITHUB_REF_NAME}"; fi
+      - run: uv run pytest
+      - run: uv run pyright
+
+  build-dist:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - name: Check artifacts
+        run: |
+          pkg=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          test -f "dist/agent_framework_diffbot-${pkg}.tar.gz"
+          test -f "dist/agent_framework_diffbot-${pkg}-py3-none-any.whl"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    if: github.ref_type == 'tag'
+    needs: build-dist
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    if: github.ref_type == 'tag'
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes --title "${GITHUB_REF_NAME}"
