@@ -9,9 +9,7 @@ from tests.conftest import TOKEN, json_response, make_client, run
 
 async def test_httpx_log_redacts_token(caplog):
     caplog.set_level(logging.INFO, logger="httpx")
-    client, rec = make_client(
-        json_response({"objects": [{"title": "T", "content": "c", "pageUrl": "https://e.com/"}]})
-    )
+    client, rec = make_client(json_response({"objects": [{"title": "T", "content": "c", "pageUrl": "https://e.com/"}]}))
     tools = {t.name: t for t in DiffbotTools(client=client).tools()}
     await run(tools["diffbot_extract"], url="https://e.com")
     assert TOKEN in str(rec.last.url)  # the SDK really did send the token in the query string
