@@ -35,9 +35,6 @@ diffbot = DiffbotTools(api_token=token)
 
 Get a token at [diffbot.com](https://www.diffbot.com).
 
-> Note: the Diffbot SDK's HTTP client (`httpx`) logs request URLs at INFO level, and the Knowledge Graph and extract
-> endpoints carry the token in the query string. Keep the `httpx` logger at WARNING in production.
-
 ## Quick start
 
 ```python

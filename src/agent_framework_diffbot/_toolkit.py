@@ -10,6 +10,7 @@ from agent_framework import FunctionTool, SecretString, load_settings
 from agent_framework.exceptions import SettingNotFoundError
 from diffbot import DiffbotAsync
 
+from ._logging import install_httpx_token_filter
 from ._tools import (
     DEFAULT_MAX_CONTENT_CHARS,
     DEFAULT_MAX_RESULTS,
@@ -59,6 +60,7 @@ class DiffbotTools:
             raise ValueError("Configure timeout on the injected client instead.")
         self._max_results = max_results
         self._max_content_chars = max_content_chars
+        install_httpx_token_filter()
 
         if client is not None:
             self._client = client

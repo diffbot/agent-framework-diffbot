@@ -177,7 +177,7 @@ async def test_validation_never_hits_network(factory, args):
 
 
 async def test_token_never_logged(caplog):
-    # httpx's own INFO request log includes ?token= for KG/extract calls (SDK behaviour); see README.
+    # Our own loggers must never include the token (httpx request logs are covered in test_logging.py).
     caplog.set_level(logging.DEBUG, logger="agent_framework_diffbot")
     caplog.set_level(logging.DEBUG, logger="agent_framework")
     client, _ = make_client(
