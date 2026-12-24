@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
+import ipaddress
 import logging
 import re
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from agent_framework import FunctionTool
 from agent_framework.exceptions import ToolExecutionException
 from diffbot import DiffbotAsync
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from . import _dql
-from ._errors import diffbot_errors
+from ._errors import diffbot_errors, redact
+from ._limits import cut_json, dumps, fit, fit_records, strip_markup
 from ._logging import install_httpx_token_filter
 
 logger = logging.getLogger("agent_framework_diffbot")
@@ -22,6 +24,9 @@ logger = logging.getLogger("agent_framework_diffbot")
 DEFAULT_MAX_RESULTS = 10
 MAX_RESULTS_CAP = 50
 DEFAULT_MAX_CONTENT_CHARS = 20_000
+MIN_CONTENT_CHARS = 1000
+EXTRACT_TIMEOUT_MS = 30_000  # server-side page fetch; the SDK makes the HTTP client wait 10s longer
+ARCHIVE_AFTER_DAYS = 150  # Diffbot's default article index covers about the last 6 months
 
 ExtractPageType = Literal["analyze", "article", "product", "discussion", "job", "image", "video", "list", "event"]
 
@@ -40,7 +45,8 @@ ORG_DESCRIPTION = (
 PERSON_DESCRIPTION = "Find people in the Diffbot Knowledge Graph by name, current employer, job title, or location."
 NEWS_DESCRIPTION = (
     "Find news articles in the Diffbot Knowledge Graph that mention an entity, contain text, match a title or "
-    "publisher, in a language (ISO 639-1 code), within a date range (YYYY-MM-DD). Newest first."
+    "publisher, in a language (ISO 639-1 code), within a date range (YYYY-MM-DD). Newest first. "
+    "Without since or until, usually only about the last 6 months are searched; pass dates to find older articles."
 )
 DQL_DESCRIPTION = (
     "Expert tool: run a raw Diffbot Query Language (DQL) query against the Knowledge Graph. The query must be "
@@ -50,6 +56,59 @@ ASK_DESCRIPTION = (
     "Ask Diffbot's LLM, which answers with web and Knowledge Graph grounding and citations. "
     "Optionally pass a JSON Schema to get structured JSON back."
 )
+
+
+# --------------------------------------------------------------------------- limits and URL checks
+
+
+def _check_limits(*, max_results: int | None = None, max_content_chars: int | None = None) -> None:
+    """Validate the limits shared by ``DiffbotTools`` and the standalone factories."""
+    if max_results is not None and not 1 <= max_results <= MAX_RESULTS_CAP:
+        raise ValueError(f"max_results must be between 1 and {MAX_RESULTS_CAP}")
+    if max_content_chars is not None and max_content_chars < MIN_CONTENT_CHARS:
+        raise ValueError(f"max_content_chars must be at least {MIN_CONTENT_CHARS}")
+
+
+def _check_host(host: str) -> None:
+    """Reject local and non-global hosts without any DNS lookup (Diffbot does the fetching)."""
+    host = host.rstrip(".")
+    if not host or "%" in host or host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("url must point to a public host")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Shorthand IPv4 forms such as 127.1, 2130706433 or 0x7f000001.
+        if re.fullmatch(r"0x[0-9a-f]*|[0-9]+", host.rsplit(".", 1)[-1]):
+            raise ValueError("url must point to a public host") from None
+        return
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if not ip.is_global or ip.is_multicast:
+        raise ValueError("url must point to a public host")
+
+
+def _normalize_url(v: str) -> str:
+    """Return an absolute http(s) URL with a lowercase scheme, adding ``https://`` when there is none."""
+    v = v.strip()
+    if not v or re.search(r"[\s\x00-\x1f\x7f]", v):
+        raise ValueError("url must not contain whitespace or control characters")
+    scheme = re.match(r"([a-z][a-z0-9+.-]*):", v, re.I)
+    # "example.com:8080/x" is a host and a port, not a scheme.
+    if scheme and not re.match(r"[\w-]+(\.[\w-]+)+:[0-9]+([/?#]|$)", v):
+        name = scheme.group(1).lower()
+        if name not in ("http", "https") or not v[scheme.end() :].startswith("//"):
+            raise ValueError("only http and https URLs are supported")
+        v = name + v[scheme.end() - 1 :]
+    else:
+        v = ("https:" if v.startswith("//") else "https://") + v
+    parts = urlsplit(v)  # raises ValueError for a malformed IPv6 host
+    _ = parts.port  # raises ValueError for a malformed port
+    if "@" in parts.netloc or "\\" in parts.netloc:
+        raise ValueError("url must not contain credentials or backslashes")
+    if not parts.hostname:
+        raise ValueError("url must include a host")
+    _check_host(parts.hostname)
+    return v
 
 
 # --------------------------------------------------------------------------- input models
@@ -68,8 +127,12 @@ class _Base(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+def _stripped(max_length: int) -> StringConstraints:
+    return StringConstraints(strip_whitespace=True, min_length=1, max_length=max_length)
+
+
 class WebSearchInput(_Base):
-    query: Annotated[str, Field(min_length=1, max_length=500, description="Natural-language web search query.")]
+    query: Annotated[str, _stripped(500), Field(description="Natural-language web search query.")]
 
 
 class ExtractInput(_Base):
@@ -82,15 +145,7 @@ class ExtractInput(_Base):
     @field_validator("url")
     @classmethod
     def _url(cls, v: str) -> str:
-        v = v.strip()
-        if not v or re.search(r"[\s\x00-\x1f\x7f]", v):
-            raise ValueError("url must not contain whitespace or control characters")
-        if "://" in v:
-            if v.split("://", 1)[0].lower() not in ("http", "https"):
-                raise ValueError("only http and https URLs are supported")
-        elif re.match(r"^(file|javascript|data|ftp|mailto|about|blob|vbscript):", v, re.I):
-            raise ValueError("only http and https URLs are supported")
-        return v
+        return _normalize_url(v)
 
 
 class OrganizationSearchInput(_Base):
@@ -101,8 +156,12 @@ class OrganizationSearchInput(_Base):
     country: Text | None = Field(None, description="Headquarters country, e.g. 'Germany'.")
     min_employees: int | None = Field(None, ge=0, le=10_000_000, description="Minimum employee count.")
     max_employees: int | None = Field(None, ge=0, le=10_000_000, description="Maximum employee count.")
-    min_revenue_usd: float | None = Field(None, ge=0, description="Minimum annual revenue in USD.")
-    max_revenue_usd: float | None = Field(None, ge=0, description="Maximum annual revenue in USD.")
+    min_revenue_usd: float | None = Field(
+        None, ge=0, le=1e15, allow_inf_nan=False, description="Minimum annual revenue in USD."
+    )
+    max_revenue_usd: float | None = Field(
+        None, ge=0, le=1e15, allow_inf_nan=False, description="Maximum annual revenue in USD."
+    )
     is_public: bool | None = Field(None, description="True for publicly traded companies, false for private.")
 
     @field_validator("name", "homepage", "industry", "city", "country")
@@ -175,17 +234,13 @@ class DqlInput(_Base):
 
 
 class AskInput(_Base):
-    question: Annotated[str, Field(min_length=1, max_length=4000, description="Question for Diffbot's LLM.")]
+    question: Annotated[str, _stripped(4000), Field(description="Question for Diffbot's LLM.")]
     json_schema: dict[str, Any] | None = Field(
         None, description="Optional JSON Schema; when given, the answer is returned as JSON matching it."
     )
 
 
 # --------------------------------------------------------------------------- shaping
-
-
-def _dumps(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, default=str)
 
 
 def _get(d: Any, path: str) -> Any:
@@ -205,6 +260,11 @@ def _cut(v: Any, n: int) -> Any:
     return v[:n] if isinstance(v, str) else v
 
 
+def _date(v: Any) -> Any:
+    """Diffbot dates look like ``d2026-12-01T10:00``; drop the leading ``d``."""
+    return v[1:] if isinstance(v, str) and re.match(r"d\d", v) else v
+
+
 def _shape_org(e: dict[str, Any]) -> dict[str, Any]:
     cats = e.get("categories") or []
     return _clean(
@@ -212,12 +272,12 @@ def _shape_org(e: dict[str, Any]) -> dict[str, Any]:
             "name": e.get("name"),
             "diffbotUri": e.get("diffbotUri"),
             "homepageUri": e.get("homepageUri"),
-            "summary": e.get("summary"),
+            "summary": _cut(e.get("summary"), 500),
             "description": _cut(e.get("description"), 500),
             "nbEmployees": e.get("nbEmployees"),
             "revenue": _clean({"value": _get(e, "revenue.value"), "currency": _get(e, "revenue.currency")}),
             "isPublic": e.get("isPublic"),
-            "foundingDate": _get(e, "foundingDate.str"),
+            "foundingDate": _date(_get(e, "foundingDate.str")),
             "ceo": _get(e, "ceo.name"),
             "industries": [c.get("name") for c in cats[:5] if isinstance(c, dict) and c.get("name")],
             "city": _get(e, "location.city.name"),
@@ -227,18 +287,26 @@ def _shape_org(e: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _shape_person(e: dict[str, Any]) -> dict[str, Any]:
+def _shape_person(e: dict[str, Any], employer: str | None = None, title: str | None = None) -> dict[str, Any]:
+    def misses(wanted: str | None, value: Any) -> bool:
+        return bool(wanted) and str(wanted).strip().casefold() not in str(value or "").casefold()
+
     emps = [x for x in (e.get("employments") or []) if isinstance(x, dict)]
-    current = [x for x in emps if x.get("isCurrent")] or emps
+    # Jobs matching the searched employer and title come first (stable, so otherwise in Diffbot's order).
+    emps.sort(key=lambda x: (misses(employer, _get(x, "employer.name")), misses(title, x.get("title"))))
+
+    def jobs(current: bool) -> list[dict[str, Any]]:
+        chosen = [x for x in emps if bool(x.get("isCurrent")) is current]
+        return [_clean({"employer": _get(x, "employer.name"), "title": x.get("title")}) for x in chosen[:3]]
+
     return _clean(
         {
             "name": e.get("name"),
             "diffbotUri": e.get("diffbotUri"),
-            "summary": e.get("summary"),
+            "summary": _cut(e.get("summary"), 500),
             "description": _cut(e.get("description"), 500),
-            "currentEmployments": [
-                _clean({"employer": _get(x, "employer.name"), "title": x.get("title")}) for x in current[:3]
-            ],
+            "currentEmployments": jobs(True),
+            "pastEmployments": jobs(False),
             "city": _get(e, "location.city.name"),
             "country": _get(e, "location.country.name"),
             "linkedInUri": e.get("linkedInUri"),
@@ -255,7 +323,7 @@ def _shape_article(e: dict[str, Any]) -> dict[str, Any]:
             "pageUrl": e.get("pageUrl"),
             "siteName": e.get("siteName"),
             "author": e.get("author"),
-            "date": _get(e, "date.str"),
+            "date": _date(_get(e, "date.str")),
             "language": e.get("language"),
             "sentiment": e.get("sentiment"),
             "tags": [t.get("label") for t in tags[:5] if isinstance(t, dict) and t.get("label")],
@@ -290,18 +358,59 @@ def _shape_entity(e: dict[str, Any]) -> dict[str, Any]:
     return _shape_generic(e)
 
 
-def _entities(resp: Any) -> list[dict[str, Any]]:
+def _rows(resp: Any, key: str, token: str) -> list[Any]:
+    """The result list of a response. A missing list is a failure; an empty one is a valid answer."""
+    rows = resp.get(key)
+    if isinstance(rows, list):
+        return rows
+    if key == "data" and resp.get("hits") == 0:
+        return []
+    message = resp.get("message") or resp.get("error")
+    detail = f": {redact(message, token)}" if isinstance(message, str) else ""
+    raise ToolExecutionException(f"Diffbot returned an unexpected response (no results field){detail}")
+
+
+def _entities(resp: Any, token: str) -> list[dict[str, Any]]:
     out = []
-    for hit in (resp or {}).get("data") or []:
+    for hit in _rows(resp, "data", token):
         ent = hit.get("entity") if isinstance(hit, dict) else None
         if isinstance(ent, dict):
             out.append(ent)
     return out
 
 
+def _dql_records(resp: Any, token: str) -> list[dict[str, Any]]:
+    """Entities, plus the ``value``/``count`` rows that facet queries return."""
+    out = []
+    for hit in _rows(resp, "data", token):
+        if not isinstance(hit, dict):
+            continue
+        if isinstance(hit.get("entity"), dict):
+            out.append(_shape_entity(hit["entity"]))
+        elif "count" in hit:
+            out.append(_clean({"value": _cut(hit.get("value"), 500), "count": hit["count"]}))
+    return out
+
+
+def _kg_output(query: str, resp: Any, records: list[dict[str, Any]], limit: int, note: str = "") -> str:
+    # The echoed query is capped so that it cannot crowd out the results.
+    head: dict[str, Any] = {"query": cut_json(query, limit // 4), "hits": resp.get("hits")}
+    if note:
+        head["note"] = cut_json(note, limit // 4)
+    return fit_records(head, records, limit)
+
+
 def _tool(name: str, description: str, func: Any, model: type[BaseModel]) -> FunctionTool:
     install_httpx_token_filter()  # standalone factories may be used without DiffbotTools
-    return FunctionTool(name=name, description=description, func=func, input_model=model, approval_mode="never_require")
+    return FunctionTool(
+        name=name,
+        description=description,
+        func=func,
+        input_model=model,
+        approval_mode="never_require",
+        # Results are third-party web content; prompt-injection middleware reads this label.
+        additional_properties={"source_integrity": "untrusted"},
+    )
 
 
 def _build(builder: Any, **kwargs: Any) -> str:
@@ -317,47 +426,68 @@ def _build(builder: Any, **kwargs: Any) -> str:
 def web_search_tool(
     client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS
 ) -> FunctionTool:
+    _check_limits(max_results=max_results, max_content_chars=max_content_chars)
+
     async def diffbot_web_search(query: str) -> str:
         logger.debug("diffbot_web_search")
         async with diffbot_errors(client.token):
-            resp = await client.web_search(query, num_results=max_results)
-        per = max_content_chars // max(1, max_results)
-        results = [_shape_web_result(r, per) for r in (resp or {}).get("search_results") or []]
-        return _dumps({"query": query, "results": results})
+            resp: Any = await client.web_search(query, num_results=max_results)
+            rows = _rows(resp, "search_results", client.token)
+            results = [_shape_web_result(r, max_content_chars) for r in rows]
+            head = {"query": cut_json(query, max_content_chars // 4)}
+            if results:
+                # Split what titles and URLs leave over between the page texts, so that all results fit.
+                fixed = len(dumps(head)) + 50 + sum(len(dumps({**r, "content": ""})) + 2 for r in results)
+                per = min(max_content_chars // max_results, max(200, (max_content_chars - fixed) // len(results)))
+                for r in results:
+                    if isinstance(r.get("content"), str):
+                        r["content"] = cut_json(r["content"], per)
+            return fit_records(head, results, max_content_chars)
 
     return _tool("diffbot_web_search", WEB_SEARCH_DESCRIPTION, diffbot_web_search, WebSearchInput)
 
 
 def extract_tool(client: DiffbotAsync, *, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS) -> FunctionTool:
+    _check_limits(max_content_chars=max_content_chars)
+
     async def diffbot_extract(url: str, page_type: str = "analyze") -> str:
         logger.debug("diffbot_extract")
         async with diffbot_errors(client.token):
+            fmt = "markdown" if page_type == "analyze" else "json"
+            resp: Any = await client.extract(url, api=page_type, fmt=fmt, timeout=EXTRACT_TIMEOUT_MS)
+            objs = (resp or {}).get("objects") or []
+            if not objs:
+                return dumps({"url": url, "content": "", "note": "No content extracted."})
+            obj = objs[0]
+            page_url = _cut(obj.get("pageUrl") or url, 2048)
+            omitted = {"omittedObjects": len(objs) - 1} if len(objs) > 1 else {}
             if page_type == "analyze":
-                resp: Any = await client.extract(url, api="analyze", fmt="markdown")
-            else:
-                resp = await client.extract(url, api=page_type, fmt="json")
-        objs = (resp or {}).get("objects") or []
-        if not objs:
-            return _dumps({"url": url, "content": "", "note": "No content extracted."})
-        obj = objs[0]
-        if page_type == "analyze":
-            content = obj.get("content") or obj.get("text") or ""
-            return _dumps(
-                {
-                    "url": obj.get("pageUrl") or url,
-                    "title": obj.get("title"),
+                content = obj.get("content") or obj.get("text") or ""
+                out = {
+                    "url": page_url,
+                    "title": _cut(obj.get("title"), 500),
                     "type": obj.get("type"),
                     "content": content[:max_content_chars],
                     "truncated": len(content) > max_content_chars,
+                    **omitted,
                 }
-            )
-        trimmed = {k: _cut(v, max_content_chars) for k, v in obj.items() if k not in ("html", "dom", "links")}
-        return _dumps({"url": obj.get("pageUrl") or url, "type": page_type, "object": trimmed})
+                if not content:
+                    out["note"] = "No content extracted."
+                return dumps(out)
+            trimmed, cut = strip_markup(dict(obj), max_content_chars)
+            head = {"url": page_url, "type": page_type, **omitted}
+            overhead = len(dumps({**head, "truncated": False, "object": {}})) - 2
+            shrunk = fit(trimmed, max_content_chars - overhead)
+            return dumps({**head, "truncated": cut or shrunk, "object": trimmed})
 
     return _tool("diffbot_extract", EXTRACT_DESCRIPTION, diffbot_extract, ExtractInput)
 
 
-def organization_search_tool(client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS) -> FunctionTool:
+def organization_search_tool(
+    client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS
+) -> FunctionTool:
+    _check_limits(max_results=max_results, max_content_chars=max_content_chars)
+
     async def diffbot_search_organizations(
         name: str | None = None,
         homepage: str | None = None,
@@ -385,15 +515,18 @@ def organization_search_tool(client: DiffbotAsync, *, max_results: int = DEFAULT
         )
         logger.debug("diffbot_search_organizations query=%s", query)
         async with diffbot_errors(client.token):
-            resp = await client.dql(query, size=max_results)
-        return _dumps(
-            {"query": query, "hits": (resp or {}).get("hits"), "results": [_shape_org(e) for e in _entities(resp)]}
-        )
+            resp: Any = await client.dql(query, size=max_results)
+            records = [_shape_org(e) for e in _entities(resp, client.token)]
+            return _kg_output(query, resp, records, max_content_chars)
 
     return _tool("diffbot_search_organizations", ORG_DESCRIPTION, diffbot_search_organizations, OrganizationSearchInput)
 
 
-def person_search_tool(client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS) -> FunctionTool:
+def person_search_tool(
+    client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS
+) -> FunctionTool:
+    _check_limits(max_results=max_results, max_content_chars=max_content_chars)
+
     async def diffbot_search_people(
         name: str | None = None,
         employer: str | None = None,
@@ -404,15 +537,36 @@ def person_search_tool(client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_R
         query = _build(_dql.build_person_query, name=name, employer=employer, title=title, city=city, country=country)
         logger.debug("diffbot_search_people query=%s", query)
         async with diffbot_errors(client.token):
-            resp = await client.dql(query, size=max_results)
-        return _dumps(
-            {"query": query, "hits": (resp or {}).get("hits"), "results": [_shape_person(e) for e in _entities(resp)]}
-        )
+            resp: Any = await client.dql(query, size=max_results)
+            records = [_shape_person(e, employer, title) for e in _entities(resp, client.token)]
+            return _kg_output(query, resp, records, max_content_chars)
 
     return _tool("diffbot_search_people", PERSON_DESCRIPTION, diffbot_search_people, PersonSearchInput)
 
 
-def news_search_tool(client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS) -> FunctionTool:
+def _today() -> dt.date:
+    return dt.date.today()
+
+
+async def _article_dql(client: DiffbotAsync, query: str, size: int, *, archive: bool) -> Any:
+    if not archive:
+        return await client.dql(query, size=size)
+    # Diffbot documents searchArchive as a query parameter and client.dql() can only add to the body,
+    # so build the request here and send it in both places.
+    response = await client.request(
+        "POST",
+        client.dql_url,
+        params={"token": client.token, "searchArchive": 1},
+        json={"query": query, "size": size, "searchArchive": 1},
+    )
+    return response.json()
+
+
+def news_search_tool(
+    client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS
+) -> FunctionTool:
+    _check_limits(max_results=max_results, max_content_chars=max_content_chars)
+
     async def diffbot_search_news(
         mentions: str | None = None,
         text: str | None = None,
@@ -433,40 +587,56 @@ def news_search_tool(client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RES
             until=until,
         )
         logger.debug("diffbot_search_news query=%s", query)
+        archive = any(d is not None and (_today() - d).days > ARCHIVE_AFTER_DAYS for d in (since, until))
         async with diffbot_errors(client.token):
-            resp = await client.dql(query, size=max_results)
-        return _dumps(
-            {"query": query, "hits": (resp or {}).get("hits"), "results": [_shape_article(e) for e in _entities(resp)]}
-        )
+            resp: Any = await _article_dql(client, query, max_results, archive=archive)
+            records = [_shape_article(e) for e in _entities(resp, client.token)]
+            # Diffbot explains here when it changed the query, e.g. limited it to recent articles.
+            reasons = [r.get("reason") for r in resp.get("rewrites") or [] if isinstance(r, dict)]
+            note = "; ".join(str(r) for r in reasons if r)
+            return _kg_output(query, resp, records, max_content_chars, note)
 
     return _tool("diffbot_search_news", NEWS_DESCRIPTION, diffbot_search_news, NewsSearchInput)
 
 
-def dql_tool(client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS) -> FunctionTool:
+def dql_tool(
+    client: DiffbotAsync, *, max_results: int = DEFAULT_MAX_RESULTS, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS
+) -> FunctionTool:
+    _check_limits(max_results=max_results, max_content_chars=max_content_chars)
+
     async def diffbot_dql(query: str, offset: int = 0) -> str:
         logger.debug("diffbot_dql query=%s", query)
         async with diffbot_errors(client.token):
-            resp = await client.dql(query, size=max_results, from_=offset)
-        return _dumps(
-            {"query": query, "hits": (resp or {}).get("hits"), "results": [_shape_entity(e) for e in _entities(resp)]}
-        )
+            resp: Any = await client.dql(query, size=max_results, from_=offset)
+            return _kg_output(query, resp, _dql_records(resp, client.token), max_content_chars)
 
     return _tool("diffbot_dql", DQL_DESCRIPTION, diffbot_dql, DqlInput)
 
 
-_THINK = re.compile(r"<think>.*?</think>", re.S)
+# An unclosed block runs to the end of the text.
+_THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S)
 
 
 def ask_tool(client: DiffbotAsync, *, max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS) -> FunctionTool:
+    _check_limits(max_content_chars=max_content_chars)
+
     async def diffbot_ask(question: str, json_schema: dict[str, Any] | None = None) -> str:
         logger.debug("diffbot_ask")
         messages: Any = [{"role": "user", "content": question}]
         async with diffbot_errors(client.token):
             if json_schema is not None:
                 answer: Any = await client.ask_json(messages, schema=json_schema)
-                return _dumps({"answer": answer})
+                if len(dumps(answer)) > max_content_chars:
+                    # Cut JSON would no longer match the schema.
+                    raise ToolExecutionException(
+                        f"The Diffbot answer is over the {max_content_chars} character limit. "
+                        "Ask for less or use a smaller schema."
+                    )
+                return dumps({"answer": answer})
             text = "".join([c async for c in client.ask(messages)])
-        text = _THINK.sub("", text).strip()
-        return _dumps({"answer": text[:max_content_chars]})
+            text = _THINK.sub("", text).strip()
+            if not text:
+                raise ToolExecutionException("Diffbot returned an empty answer.")
+            return dumps({"answer": text[:max_content_chars], "truncated": len(text) > max_content_chars})
 
     return _tool("diffbot_ask", ASK_DESCRIPTION, diffbot_ask, AskInput)

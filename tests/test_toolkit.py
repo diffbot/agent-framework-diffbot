@@ -5,7 +5,17 @@ import pytest
 from agent_framework import FunctionTool
 from agent_framework.exceptions import SettingNotFoundError
 
-from agent_framework_diffbot import DEFAULT_TOOL_NAMES, DiffbotTools
+from agent_framework_diffbot import (
+    DEFAULT_TOOL_NAMES,
+    DiffbotTools,
+    ask_tool,
+    dql_tool,
+    extract_tool,
+    news_search_tool,
+    organization_search_tool,
+    person_search_tool,
+    web_search_tool,
+)
 from tests.conftest import TOKEN, json_response, make_client
 
 
@@ -97,3 +107,21 @@ def test_no_forbidden_credential_sources():
     text = "".join(p.read_text() for p in src.rglob("*.py"))
     assert "resolve_token" not in text
     assert ".diffbot/credentials" not in text
+
+
+_SEARCHES = [web_search_tool, organization_search_tool, person_search_tool, news_search_tool, dql_tool]
+
+
+@pytest.mark.parametrize("factory", _SEARCHES)
+@pytest.mark.parametrize("bad", [-1, 0, 51])
+def test_factories_check_max_results(factory, bad):
+    client, _ = make_client(json_response({}))
+    with pytest.raises(ValueError, match="max_results"):
+        factory(client, max_results=bad)
+
+
+@pytest.mark.parametrize("factory", [*_SEARCHES, extract_tool, ask_tool])
+def test_factories_check_max_content_chars(factory):
+    client, _ = make_client(json_response({}))
+    with pytest.raises(ValueError, match="max_content_chars"):
+        factory(client, max_content_chars=999)

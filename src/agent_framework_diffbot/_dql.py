@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from urllib.parse import urlsplit
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _LANG = re.compile(r"^[a-z]{2}$")
@@ -20,11 +21,11 @@ def quote(value: str) -> str:
 
 
 def normalize_homepage(value: str) -> str:
-    """``https://www.Diffbot.com/products`` -> ``diffbot.com``."""
+    """``https://www.Diffbot.com:443/products?x=1`` -> ``diffbot.com`` (the host only)."""
     v = value.strip().lower()
-    v = re.sub(r"^https?://", "", v)
-    v = re.sub(r"^www\.", "", v)
-    v = v.split("/", 1)[0]
+    if "://" not in v:
+        v = "//" + v
+    v = re.sub(r"^www\.", "", urlsplit(v).hostname or "")
     if not v:
         raise ValueError("homepage must not be empty")
     return v
