@@ -111,3 +111,16 @@ def test_injection(evil):
         build_article_query(mentions=evil, title=evil),
     ):
         assert _unquoted(q).count("type:") == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://www.example.com?x=1",
+        "example.com:8080",
+        "HTTP://user@WWW.Example.com:443/a#b",
+        "www.example.com#top",
+    ],
+)
+def test_normalize_homepage_keeps_host_only(raw):
+    assert normalize_homepage(raw) == "example.com"

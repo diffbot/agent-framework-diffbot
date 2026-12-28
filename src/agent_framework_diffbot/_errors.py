@@ -53,6 +53,11 @@ def _message(exc: BaseException, token: str | None) -> str:
     if isinstance(exc, httpx.HTTPError):
         # str(exc) may contain the request URL, which carries token=.
         return f"Could not reach Diffbot ({type(exc).__name__})."
+    if isinstance(exc, (httpx.InvalidURL, ValueError, TypeError, KeyError, AttributeError)):
+        # A response the SDK or the result shaping could not read.
+        return "Diffbot returned an unexpected response."
+    if isinstance(exc, RuntimeError):
+        return "The Diffbot request failed. The client or its event loop may be closed."
     return f"Diffbot error: {redact(str(exc), token)}"
 
 
@@ -64,5 +69,14 @@ def to_tool_exception(exc: BaseException, *, token: str | None) -> ToolExecution
 async def diffbot_errors(token: str | None) -> AsyncIterator[None]:
     try:
         yield
-    except (DiffbotError, httpx.HTTPError) as exc:
+    except (
+        DiffbotError,
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+    ) as exc:
         raise to_tool_exception(exc, token=token) from None

@@ -8,13 +8,13 @@ from typing import TypedDict
 
 from agent_framework import FunctionTool, SecretString, load_settings
 from agent_framework.exceptions import SettingNotFoundError
-from diffbot import DiffbotAsync
+from diffbot import DiffbotAsync, RetryPolicy
 
 from ._logging import install_httpx_token_filter
 from ._tools import (
     DEFAULT_MAX_CONTENT_CHARS,
     DEFAULT_MAX_RESULTS,
-    MAX_RESULTS_CAP,
+    _check_limits,
     ask_tool,
     dql_tool,
     extract_tool,
@@ -25,6 +25,9 @@ from ._tools import (
 )
 
 logger = logging.getLogger("agent_framework_diffbot")
+
+DEFAULT_TIMEOUT = 60.0  # seconds; longer than Diffbot's own 30s page fetch
+MAX_ATTEMPTS = 2  # the first try plus one retry
 
 _NO_TOKEN = (
     "No Diffbot API token found. Pass api_token=... or set the DIFFBOT_API_TOKEN environment variable "
@@ -50,10 +53,7 @@ class DiffbotTools:
         max_results: int = DEFAULT_MAX_RESULTS,
         max_content_chars: int = DEFAULT_MAX_CONTENT_CHARS,
     ) -> None:
-        if not 1 <= max_results <= MAX_RESULTS_CAP:
-            raise ValueError(f"max_results must be between 1 and {MAX_RESULTS_CAP}")
-        if max_content_chars < 1000:
-            raise ValueError("max_content_chars must be at least 1000")
+        _check_limits(max_results=max_results, max_content_chars=max_content_chars)
         if client is not None and api_token is not None:
             raise ValueError("Pass either api_token or client, not both.")
         if client is not None and timeout is not None:
@@ -82,10 +82,11 @@ class DiffbotTools:
         token = secret.get_secret_value() if isinstance(secret, SecretString) else secret
         if not token or not token.strip():
             raise SettingNotFoundError(_NO_TOKEN)
-        if timeout is None:
-            self._client = DiffbotAsync(token.strip())
-        else:
-            self._client = DiffbotAsync(token.strip(), timeout=timeout)
+        self._client = DiffbotAsync(
+            token.strip(),
+            timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+            retry=RetryPolicy(max_attempts=MAX_ATTEMPTS),
+        )
         self._owns_client = True
 
     @property
@@ -97,13 +98,13 @@ class DiffbotTools:
         out = [
             web_search_tool(c, max_results=n, max_content_chars=m),
             extract_tool(c, max_content_chars=m),
-            organization_search_tool(c, max_results=n),
-            person_search_tool(c, max_results=n),
-            news_search_tool(c, max_results=n),
+            organization_search_tool(c, max_results=n, max_content_chars=m),
+            person_search_tool(c, max_results=n, max_content_chars=m),
+            news_search_tool(c, max_results=n, max_content_chars=m),
             ask_tool(c, max_content_chars=m),
         ]
         if include_dql:
-            out.append(dql_tool(c, max_results=n))
+            out.append(dql_tool(c, max_results=n, max_content_chars=m))
         return out
 
     async def close(self) -> None:

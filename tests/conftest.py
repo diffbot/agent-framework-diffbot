@@ -52,7 +52,9 @@ async def run(tool: Any, **args: Any) -> Any:
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+def _clean_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    if request.node.get_closest_marker("live"):
+        return  # live tests need the real token
     monkeypatch.delenv("DIFFBOT_API_TOKEN", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
 

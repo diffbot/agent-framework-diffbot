@@ -1,29 +1,51 @@
 name: live-tests
 
-# Calls the real Diffbot API. Runs on pushes to main, manual dispatch, and on the
-# 1st and 15th of each month. Never runs on pull requests or forks.
+# Calls the real Diffbot API (7 calls). Runs on pushes to main, manual dispatch, and on
+# the 1st and 15th of each month.
+# Never add pull_request or pull_request_target: this workflow reads a token.
 on:
   push:
     branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: "17 14 1,15 * *"
+    - cron: "17 14 1,15 * *" # 1st and 15th of each month
 
 permissions:
   contents: read
 
-concurrency: live-tests
+concurrency:
+  group: live-tests
+  cancel-in-progress: false
 
 jobs:
   live:
-    if: github.event_name != 'pull_request'
+    if: github.repository == 'diffbot/agent-framework-diffbot'
     runs-on: ubuntu-latest
-    env:
-      DIFFBOT_API_TOKEN: ${{ secrets.DIFFBOT_API_TOKEN }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
       - run: uv sync --frozen --extra dev
-      - run: uv run pytest -m live -v
+      # Without the secret, a manual run fails; push and scheduled runs warn and skip the tests.
+      - name: Check for a live token
+        id: token
+        env:
+          DIFFBOT_API_TOKEN: ${{ secrets.DIFFBOT_API_TOKEN }}
+        run: |
+          if [ -n "$DIFFBOT_API_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] || [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            echo "::warning::DIFFBOT_API_TOKEN is not set for this repository; live tests were NOT run."
+          else
+            echo "::error::DIFFBOT_API_TOKEN is not set for this repository."
+            exit 1
+          fi
+      - name: Live smoke tests
+        if: steps.token.outputs.present == 'true'
+        env:
+          DIFFBOT_API_TOKEN: ${{ secrets.DIFFBOT_API_TOKEN }}
+        run: uv run --frozen pytest -m live -v
